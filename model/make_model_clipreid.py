@@ -4,6 +4,7 @@ import numpy as np
 from .clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
 _tokenizer = _Tokenizer()
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+from .part_decoder import PartAwareDecoder
 
 def weights_init_kaiming(m):
     classname = m.__class__.__name__
@@ -56,6 +57,7 @@ class build_transformer(nn.Module):
         self.cos_layer = cfg.MODEL.COS_LAYER
         self.neck = cfg.MODEL.NECK
         self.neck_feat = cfg.TEST.NECK_FEAT
+        self.use_part_feature = cfg.TEST.USE_PART_FEATURE
         if self.model_name == 'ViT-B-16':
             self.in_planes = 768
             self.in_planes_proj = 512
@@ -106,6 +108,36 @@ class build_transformer(nn.Module):
 
         dataset_name = cfg.DATASETS.NAMES
         self.prompt_learner = PromptLearner(num_classes, dataset_name, clip_model.dtype, clip_model.token_embedding)
+        self.part_enabled = self.model_name == 'ViT-B-16' and cfg.MODEL.PART_ENABLED
+        if self.part_enabled:
+            self.num_parts = cfg.MODEL.PART_NUM
+            self.part_dim = cfg.MODEL.PART_DIM
+            self.part_decoder = PartAwareDecoder(
+                input_dim=self.in_planes,
+                part_dim=cfg.MODEL.PART_DIM,
+                num_parts=cfg.MODEL.PART_NUM,
+                num_heads=cfg.MODEL.PART_HEADS,
+                ffn_dim=cfg.MODEL.PART_FFN_DIM,
+                dropout=cfg.MODEL.PART_DROPOUT,
+                num_layers=cfg.MODEL.PART_DECODER_LAYERS,
+            )
+            self.part_bottlenecks = nn.ModuleList([
+                nn.BatchNorm1d(cfg.MODEL.PART_DIM)
+                for _ in range(cfg.MODEL.PART_NUM)
+            ])
+            self.part_classifiers = nn.ModuleList([
+                nn.Linear(cfg.MODEL.PART_DIM, self.num_classes, bias=False)
+                for _ in range(cfg.MODEL.PART_NUM)
+            ])
+            for bn in self.part_bottlenecks:
+                bn.bias.requires_grad_(False)
+                bn.apply(weights_init_kaiming)
+            for classifier in self.part_classifiers:
+                classifier.apply(weights_init_classifier)
+        else:
+            self.num_parts = 0
+            self.part_dim = 0
+
         self.text_encoder = TextEncoder(clip_model)
 
     def forward(self, x = None, label=None, get_image = False, get_text = False, cam_label= None, view_label=None):
@@ -141,33 +173,87 @@ class build_transformer(nn.Module):
             img_feature = image_features[:,0]
             img_feature_proj = image_features_proj[:,0]
 
+        part_features = None
+        part_attn = None
+        part_bn_features = []
+        part_scores = []
+        if self.part_enabled:
+            patch_tokens = image_features[:, 1:, :]  # [B, N, 768]
+            assert patch_tokens.ndim == 3
+            assert patch_tokens.shape[-1] == self.in_planes
+            part_features, part_attn = self.part_decoder(patch_tokens)  # [B, K, D], [B, K, N]
+            for k in range(self.num_parts):
+                raw_part = part_features[:, k, :]
+                bn_part = self.part_bottlenecks[k](raw_part)
+                part_bn_features.append(bn_part)
+                if self.training:
+                    part_scores.append(self.part_classifiers[k](bn_part))
+
         feat = self.bottleneck(img_feature) 
         feat_proj = self.bottleneck_proj(img_feature_proj) 
         
         if self.training:
             cls_score = self.classifier(feat)
             cls_score_proj = self.classifier_proj(feat_proj)
+            if self.part_enabled:
+                return {
+                    "global_scores": [cls_score, cls_score_proj],
+                    "global_features": [img_feature_last, img_feature, img_feature_proj],
+                    "image_text_feature": img_feature_proj,
+                    "part_scores": part_scores,
+                    "part_features": [part_features[:, k, :] for k in range(self.num_parts)],
+                    "part_bn_features": part_bn_features,
+                    "part_attention": part_attn,
+                }
             return [cls_score, cls_score_proj], [img_feature_last, img_feature, img_feature_proj], img_feature_proj
 
         else:
             if self.neck_feat == 'after':
                 # print("Test with feature after BN")
-                return torch.cat([feat, feat_proj], dim=1)
+                global_test_feature = torch.cat([feat, feat_proj], dim=1)
+                if self.part_enabled and self.use_part_feature:
+                    part_test_feature = torch.cat(part_bn_features, dim=1)
+                    return torch.cat([global_test_feature, part_test_feature], dim=1)
+                return global_test_feature
             else:
-                return torch.cat([img_feature, img_feature_proj], dim=1)
+                global_test_feature = torch.cat([img_feature, img_feature_proj], dim=1)
+                if self.part_enabled and self.use_part_feature:
+                    part_test_feature = torch.cat(
+                        [part_features[:, k, :] for k in range(self.num_parts)], dim=1
+                    )
+                    return torch.cat([global_test_feature, part_test_feature], dim=1)
+                return global_test_feature
 
+
+    def _load_compatible_state_dict(self, param_dict, source_path):
+        own_state = self.state_dict()
+        loaded, unexpected, mismatched = [], [], []
+        cleaned = {}
+        for key, value in param_dict.items():
+            name = key.replace('module.', '')
+            if name not in own_state:
+                unexpected.append(name)
+                continue
+            if own_state[name].shape != value.shape:
+                mismatched.append((name, tuple(value.shape), tuple(own_state[name].shape)))
+                continue
+            cleaned[name] = value
+            loaded.append(name)
+        missing, _ = self.load_state_dict(cleaned, strict=False)
+        missing_part = [key for key in missing if key.startswith('part_')]
+        print('Loading pretrained model from {}'.format(source_path))
+        print('Loaded parameters: {}'.format(len(loaded)))
+        print('Missing part parameters: {}'.format(missing_part))
+        print('Unexpected parameters: {}'.format(unexpected))
+        print('Shape-mismatched parameters: {}'.format(mismatched))
 
     def load_param(self, trained_path):
         param_dict = torch.load(trained_path)
-        for i in param_dict:
-            self.state_dict()[i.replace('module.', '')].copy_(param_dict[i])
-        print('Loading pretrained model from {}'.format(trained_path))
+        self._load_compatible_state_dict(param_dict, trained_path)
 
     def load_param_finetune(self, model_path):
         param_dict = torch.load(model_path)
-        for i in param_dict:
-            self.state_dict()[i].copy_(param_dict[i])
-        print('Loading pretrained model for finetuning from {}'.format(model_path))
+        self._load_compatible_state_dict(param_dict, model_path)
 
 
 def make_model(cfg, num_class, camera_num, view_num):

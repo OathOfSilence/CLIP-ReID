@@ -39,6 +39,16 @@ _C.MODEL.ID_LOSS_TYPE = 'softmax'
 _C.MODEL.ID_LOSS_WEIGHT = 1.0
 _C.MODEL.TRIPLET_LOSS_WEIGHT = 1.0
 _C.MODEL.I2T_LOSS_WEIGHT = 1.0
+_C.MODEL.PART_ENABLED = True
+_C.MODEL.PART_NUM = 3
+_C.MODEL.PART_DIM = 256
+_C.MODEL.PART_HEADS = 8
+_C.MODEL.PART_FFN_DIM = 1024
+_C.MODEL.PART_DROPOUT = 0.1
+_C.MODEL.PART_DECODER_LAYERS = 1
+_C.MODEL.PART_ID_LOSS_WEIGHT = 0.25
+_C.MODEL.PART_TRIPLET_LOSS_WEIGHT = 1.0
+_C.MODEL.PART_DIVERSITY_LOSS_WEIGHT = 0.1
 
 _C.MODEL.METRIC_LOSS_TYPE = 'triplet'
 # If train with multi-gpu ddp mode, options: 'True', 'False'
@@ -225,6 +235,7 @@ _C.TEST.WEIGHT = ""
 _C.TEST.NECK_FEAT = 'after'
 # Whether feature is nomalized before test, if yes, it is equivalent to cosine distance
 _C.TEST.FEAT_NORM = 'yes'
+_C.TEST.USE_PART_FEATURE = True
 
 # Name for saving the distmat after testing.
 _C.TEST.DIST_MAT = "dist_mat.npy"

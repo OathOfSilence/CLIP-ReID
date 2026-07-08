@@ -93,9 +93,21 @@ def do_train_stage2(cfg,
             else: 
                 target_view = None
             with amp.autocast(enabled=True):
-                score, feat, image_features = model(x = img, label = target, cam_label=target_cam, view_label=target_view)
-                logits = image_features @ text_features.t()
-                loss = loss_fn(score, feat, target, target_cam, logits)
+                outputs = model(x=img, label=target, cam_label=target_cam, view_label=target_view)
+                if isinstance(outputs, dict):
+                    image_features = outputs["image_text_feature"]
+                    logits = image_features @ text_features.t()
+                    loss, loss_dict = loss_fn(
+                        outputs=outputs,
+                        target=target,
+                        target_cam=target_cam,
+                        i2tscore=logits,
+                    )
+                else:
+                    score, feat, image_features = outputs
+                    logits = image_features @ text_features.t()
+                    loss = loss_fn(score, feat, target, target_cam, logits)
+                    loss_dict = None
 
             scaler.scale(loss).backward()
 
@@ -115,9 +127,24 @@ def do_train_stage2(cfg,
 
             torch.cuda.synchronize()
             if (n_iter + 1) % log_period == 0:
-                logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, Base Lr: {:.2e}"
-                            .format(epoch, (n_iter + 1), len(train_loader_stage2),
-                                    loss_meter.avg, acc_meter.avg, scheduler.get_lr()[0]))
+                if loss_dict is not None:
+                    logger.info(
+                        "Epoch[{}] Iteration[{}/{}] Total: {:.3f}, Global ID: {:.3f}, "
+                        "Global Triplet: {:.3f}, I2T: {:.3f}, Part ID: {:.3f}, "
+                        "Part Triplet: {:.3f}, Part Diversity: {:.6f}, Acc: {:.3f}, Base Lr: {:.2e}"
+                        .format(epoch, (n_iter + 1), len(train_loader_stage2),
+                                loss_meter.avg,
+                                loss_dict["global_id"].item(),
+                                loss_dict["global_triplet"].item(),
+                                loss_dict["i2t"].item(),
+                                loss_dict["part_id"].item(),
+                                loss_dict["part_triplet"].item(),
+                                loss_dict["part_diversity"].item(),
+                                acc_meter.avg, scheduler.get_lr()[0]))
+                else:
+                    logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, Base Lr: {:.2e}"
+                                .format(epoch, (n_iter + 1), len(train_loader_stage2),
+                                        loss_meter.avg, acc_meter.avg, scheduler.get_lr()[0]))
 
         end_time = time.time()
         time_per_batch = (end_time - start_time) / (n_iter + 1)
