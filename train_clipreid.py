@@ -14,6 +14,12 @@ import os
 import argparse
 from config import cfg
 
+def assert_part_config(cfg):
+    assert cfg.MODEL.PART_NUM > 0
+    assert cfg.MODEL.PART_DIM > 0
+    assert cfg.MODEL.PART_DIM % cfg.MODEL.PART_HEADS == 0
+    assert cfg.MODEL.PART_DECODER_LAYERS >= 1
+
 def set_seed(seed):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
@@ -38,6 +44,7 @@ if __name__ == '__main__':
     if args.config_file != "":
         cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)
+    assert_part_config(cfg)
     cfg.freeze()
 
     set_seed(cfg.SOLVER.SEED)
