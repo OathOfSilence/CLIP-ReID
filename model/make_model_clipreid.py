@@ -82,7 +82,11 @@ class build_transformer(nn.Module):
         self.h_resolution = int((cfg.INPUT.SIZE_TRAIN[0]-16)//cfg.MODEL.STRIDE_SIZE[0] + 1)
         self.w_resolution = int((cfg.INPUT.SIZE_TRAIN[1]-16)//cfg.MODEL.STRIDE_SIZE[1] + 1)
         self.vision_stride_size = cfg.MODEL.STRIDE_SIZE[0]
-        clip_model = load_clip_to_cpu(self.model_name, self.h_resolution, self.w_resolution, self.vision_stride_size)
+        clip_model = load_clip_to_cpu(
+            self.model_name, self.h_resolution, self.w_resolution, self.vision_stride_size,
+            cfg.MODEL.NUM_KEYPOINTS if cfg.MODEL.KP_RPE else None,
+            cfg.MODEL.USE_KP_CONFIDENCE,
+            cfg.MODEL.KEYPOINTS_NORMALIZED, cfg.MODEL.KP_RPE_HIDDEN_DIM)
         # ===== 添加CPU支持=====
         # 检查 CUDA 是否可用，否则使用 CPU
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -108,17 +112,20 @@ class build_transformer(nn.Module):
         self.prompt_learner = PromptLearner(num_classes, dataset_name, clip_model.dtype, clip_model.token_embedding)
         self.text_encoder = TextEncoder(clip_model)
 
-    def forward(self, x = None, label=None, get_image = False, get_text = False, cam_label= None, view_label=None):
+    def forward(self, x=None, label=None, get_image=False, get_text=False,
+                cam_label=None, view_label=None, keypoints=None):
         if get_text == True:
             prompts = self.prompt_learner(label) 
             text_features = self.text_encoder(prompts, self.prompt_learner.tokenized_prompts)
             return text_features
 
         if get_image == True:
-            image_features_last, image_features, image_features_proj = self.image_encoder(x) 
             if self.model_name == 'RN50':
+                image_features_last, image_features, image_features_proj = self.image_encoder(x)
                 return image_features_proj[0]
             elif self.model_name == 'ViT-B-16':
+                image_features_last, image_features, image_features_proj = self.image_encoder(
+                    x, keypoints=keypoints)
                 return image_features_proj[:,0]
         
         if self.model_name == 'RN50':
@@ -136,7 +143,8 @@ class build_transformer(nn.Module):
                 cv_embed = self.sie_coe * self.cv_embed[view_label]
             else:
                 cv_embed = None
-            image_features_last, image_features, image_features_proj = self.image_encoder(x, cv_embed) 
+            image_features_last, image_features, image_features_proj = self.image_encoder(
+                x, cv_embed, keypoints=keypoints)
             img_feature_last = image_features_last[:,0]
             img_feature = image_features[:,0]
             img_feature_proj = image_features_proj[:,0]
@@ -176,7 +184,9 @@ def make_model(cfg, num_class, camera_num, view_num):
 
 
 from .clip import clip
-def load_clip_to_cpu(backbone_name, h_resolution, w_resolution, vision_stride_size):
+def load_clip_to_cpu(backbone_name, h_resolution, w_resolution, vision_stride_size,
+                     num_keypoints=30, use_kp_confidence=False,
+                     keypoints_normalized=True, kp_hidden_dim=128):
     url = clip._MODELS[backbone_name]
     model_path = clip._download(url)
 
@@ -188,7 +198,9 @@ def load_clip_to_cpu(backbone_name, h_resolution, w_resolution, vision_stride_si
     except RuntimeError:
         state_dict = torch.load(model_path, map_location="cpu")
 
-    model = clip.build_model(state_dict or model.state_dict(), h_resolution, w_resolution, vision_stride_size)
+    model = clip.build_model(
+        state_dict or model.state_dict(), h_resolution, w_resolution, vision_stride_size,
+        num_keypoints, use_kp_confidence, keypoints_normalized, kp_hidden_dim)
 
     return model
 
@@ -245,4 +257,3 @@ class PromptLearner(nn.Module):
         ) 
 
         return prompts 
-

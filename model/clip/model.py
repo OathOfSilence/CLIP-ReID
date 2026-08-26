@@ -1,5 +1,5 @@
 from collections import OrderedDict
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -162,11 +162,70 @@ class QuickGELU(nn.Module):
         return x * torch.sigmoid(1.702 * x)
 
 
+class KPRPEGenerator(nn.Module):
+    """Generate an image- and head-specific patch-to-patch attention bias.
+
+    Each patch is represented by its relative offsets to all keypoints.  A
+    small shared MLP maps that representation to one embedding per attention
+    head; pairwise embedding similarity gives the ``[B, H, N, N]`` bias.
+    """
+
+    def __init__(self, num_keypoints: int, num_heads: int, hidden_dim: int = 128,
+                 head_dim: int = 16):
+        super().__init__()
+        self.num_keypoints = num_keypoints
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * num_keypoints, hidden_dim),
+            QuickGELU(),
+            nn.Linear(hidden_dim, num_heads * head_dim),
+        )
+
+    def forward(self, relative_positions: torch.Tensor) -> torch.Tensor:
+        if relative_positions.shape[-1] != 2 * self.num_keypoints:
+            raise ValueError(
+                "KP-RPE expected {} keypoints, got relative-position width {}"
+                .format(self.num_keypoints, relative_positions.shape[-1]))
+        b, n, _ = relative_positions.shape
+        embeddings = self.mlp(relative_positions.float())
+        embeddings = embeddings.view(b, n, self.num_heads, self.head_dim)
+        embeddings = embeddings.permute(0, 2, 1, 3)
+        return torch.matmul(embeddings, embeddings.transpose(-2, -1)) / self.head_dim ** 0.5
+
+
+class KPRPEAttention(nn.MultiheadAttention):
+    """CLIP-compatible attention with an optional per-image KP-RPE bias."""
+
+    def forward(self, query, key, value, kp_rpe_bias=None, **kwargs):
+        if kp_rpe_bias is None:
+            return super().forward(query, key, value, **kwargs)
+
+        # CLIP uses LND tensors. Keep nn.MultiheadAttention's parameter names
+        # and explicitly apply its packed projection so checkpoints load as-is.
+        tgt_len, batch_size, embed_dim = query.shape
+        qkv = F.linear(query, self.in_proj_weight, self.in_proj_bias)
+        q, k, v = qkv.chunk(3, dim=-1)
+        head_dim = embed_dim // self.num_heads
+        q = q.permute(1, 0, 2).reshape(batch_size, tgt_len, self.num_heads, head_dim).transpose(1, 2)
+        k = k.permute(1, 0, 2).reshape(batch_size, tgt_len, self.num_heads, head_dim).transpose(1, 2)
+        v = v.permute(1, 0, 2).reshape(batch_size, tgt_len, self.num_heads, head_dim).transpose(1, 2)
+        logits = torch.matmul(q, k.transpose(-2, -1)) / head_dim ** 0.5
+        # This is the only point at which KP-RPE changes CLIP attention.
+        logits = logits + kp_rpe_bias.to(dtype=logits.dtype, device=logits.device)
+        attn = F.softmax(logits, dim=-1)
+        attn = F.dropout(attn, p=self.dropout, training=self.training)
+        output = torch.matmul(attn, v).transpose(1, 2).reshape(batch_size, tgt_len, embed_dim)
+        output = self.out_proj(output).permute(1, 0, 2)
+        return output, None
+
+
 class ResidualAttentionBlock(nn.Module):
-    def __init__(self, d_model: int, n_head: int, attn_mask: torch.Tensor = None):
+    def __init__(self, d_model: int, n_head: int, attn_mask: torch.Tensor = None,
+                 num_keypoints: Optional[int] = None, kp_hidden_dim: int = 128):
         super().__init__()
 
-        self.attn = nn.MultiheadAttention(d_model, n_head)
+        self.attn = KPRPEAttention(d_model, n_head)
         self.ln_1 = LayerNorm(d_model)
         self.mlp = nn.Sequential(OrderedDict([
             ("c_fc", nn.Linear(d_model, d_model * 4)),
@@ -175,30 +234,47 @@ class ResidualAttentionBlock(nn.Module):
         ]))
         self.ln_2 = LayerNorm(d_model)
         self.attn_mask = attn_mask
+        self.kp_rpe_generator = (KPRPEGenerator(num_keypoints, n_head, kp_hidden_dim)
+                                 if num_keypoints is not None else None)
+        self.kp_alpha = (nn.Parameter(torch.zeros(n_head))
+                         if num_keypoints is not None else None)
 
-    def attention(self, x: torch.Tensor):
+    def attention(self, x: torch.Tensor, relative_positions=None):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
-        return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
+        if relative_positions is None or self.kp_rpe_generator is None:
+            return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
+        patch_bias = self.kp_rpe_generator(relative_positions)
+        patch_bias = patch_bias * self.kp_alpha[None, :, None, None]
+        # CLS has no spatial coordinate: all CLS rows/columns remain exactly 0.
+        full_bias = F.pad(patch_bias, (1, 0, 1, 0), value=0.0)
+        return self.attn(x, x, x, need_weights=False, kp_rpe_bias=full_bias)[0]
 
-    def forward(self, x: torch.Tensor):
-        x = x + self.attention(self.ln_1(x))
+    def forward(self, x: torch.Tensor, relative_positions=None):
+        x = x + self.attention(self.ln_1(x), relative_positions)
         x = x + self.mlp(self.ln_2(x))
         return x
 
 
 class Transformer(nn.Module):
-    def __init__(self, width: int, layers: int, heads: int, attn_mask: torch.Tensor = None):
+    def __init__(self, width: int, layers: int, heads: int, attn_mask: torch.Tensor = None,
+                 num_keypoints: Optional[int] = None, kp_hidden_dim: int = 128):
         super().__init__()
         self.width = width
         self.layers = layers
-        self.resblocks = nn.Sequential(*[ResidualAttentionBlock(width, heads, attn_mask) for _ in range(layers)])
+        self.resblocks = nn.Sequential(*[
+            ResidualAttentionBlock(width, heads, attn_mask, num_keypoints, kp_hidden_dim)
+            for _ in range(layers)])
 
-    def forward(self, x: torch.Tensor):
-        return self.resblocks(x)
+    def forward(self, x: torch.Tensor, relative_positions=None):
+        for block in self.resblocks:
+            x = block(x, relative_positions)
+        return x
 
 
 class VisionTransformer(nn.Module):
-    def __init__(self, h_resolution: int, w_resolution: int, patch_size: int, stride_size: int, width: int, layers: int, heads: int, output_dim: int):
+    def __init__(self, h_resolution: int, w_resolution: int, patch_size: int, stride_size: int, width: int, layers: int, heads: int, output_dim: int,
+                 num_keypoints: Optional[int] = 30, use_kp_confidence: bool = False,
+                 keypoints_normalized: bool = True, kp_hidden_dim: int = 128):
         super().__init__()
         self.h_resolution = h_resolution
         self.w_resolution = w_resolution
@@ -210,13 +286,39 @@ class VisionTransformer(nn.Module):
         self.positional_embedding = nn.Parameter(scale * torch.randn(h_resolution*w_resolution + 1, width))
         self.ln_pre = LayerNorm(width)
 
-        self.transformer = Transformer(width, layers, heads)
+        self.transformer = Transformer(width, layers, heads, num_keypoints=num_keypoints,
+                                       kp_hidden_dim=kp_hidden_dim)
+        self.num_keypoints = num_keypoints
+        self.use_kp_confidence = use_kp_confidence
+        self.keypoints_normalized = keypoints_normalized
 
         self.ln_post = LayerNorm(width)
         self.proj = nn.Parameter(scale * torch.randn(width, output_dim))
 
-    def forward(self, x: torch.Tensor, cv_emb = None):
+    def _relative_positions(self, keypoints, image_h, image_w, grid_h, grid_w, dtype, device):
+        if keypoints is None or self.num_keypoints is None:
+            return None
+        if keypoints.ndim != 3 or keypoints.shape[1:] != (self.num_keypoints, 3):
+            raise ValueError("keypoints must have shape [B, {}, 3]".format(self.num_keypoints))
+        points = keypoints.to(device=device, dtype=torch.float32)
+        xy = points[..., :2]
+        if not self.keypoints_normalized:
+            xy = xy / xy.new_tensor([image_w, image_h])
+        ys = (torch.arange(grid_h, device=device, dtype=torch.float32) + .5) / grid_h
+        xs = (torch.arange(grid_w, device=device, dtype=torch.float32) + .5) / grid_w
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        mesh = torch.stack((gx, gy), dim=-1).reshape(-1, 2)
+        relative = mesh[None, :, None, :] - xy[:, None, :, :]
+        if self.use_kp_confidence:
+            relative = relative * points[:, None, :, 2:3].clamp(0, 1)
+        return relative.reshape(points.shape[0], grid_h * grid_w, -1).to(dtype=dtype)
+
+    def forward(self, x: torch.Tensor, cv_emb=None, keypoints=None):
+        image_h, image_w = x.shape[-2:]
         x = self.conv1(x)  # shape = [*, width, grid, grid]
+        grid_h, grid_w = x.shape[-2:]
+        relative_positions = self._relative_positions(
+            keypoints, image_h, image_w, grid_h, grid_w, x.dtype, x.device)
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
         x = x.permute(0, 2, 1)  # shape = [*, grid ** 2, width]
         x = torch.cat([self.class_embedding.to(x.dtype) + torch.zeros(x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device), x], dim=1)  # shape = [*, grid ** 2 + 1, width]
@@ -227,8 +329,10 @@ class VisionTransformer(nn.Module):
         
         x = x.permute(1, 0, 2)  # NLD -> LND
         
-        x11 = self.transformer.resblocks[:11](x) 
-        x12 = self.transformer.resblocks[11](x11) 
+        x11 = x
+        for block in self.transformer.resblocks[:-1]:
+            x11 = block(x11, relative_positions)
+        x12 = self.transformer.resblocks[-1](x11, relative_positions)
         x11 = x11.permute(1, 0, 2)  # LND -> NLD  
         x12 = x12.permute(1, 0, 2)  # LND -> NLD  
 
@@ -256,7 +360,11 @@ class CLIP(nn.Module):
                  transformer_heads: int,
                  transformer_layers: int,
                  h_resolution: int, 
-                 w_resolution: int
+                 w_resolution: int,
+                 num_keypoints: int = 30,
+                 use_kp_confidence: bool = False,
+                 keypoints_normalized: bool = True,
+                 kp_hidden_dim: int = 128
                  ):
         super().__init__()
 
@@ -281,7 +389,11 @@ class CLIP(nn.Module):
                 width=vision_width,
                 layers=vision_layers,
                 heads=vision_heads,
-                output_dim=embed_dim
+                output_dim=embed_dim,
+                num_keypoints=num_keypoints,
+                use_kp_confidence=use_kp_confidence,
+                keypoints_normalized=keypoints_normalized,
+                kp_hidden_dim=kp_hidden_dim
             )
             
         self.transformer = Transformer(
@@ -342,8 +454,8 @@ class CLIP(nn.Module):
     def dtype(self):
         return self.visual.conv1.weight.dtype
 
-    def encode_image(self, image):
-        return self.visual(image.type(self.dtype))
+    def encode_image(self, image, keypoints=None):
+        return self.visual(image.type(self.dtype), keypoints=keypoints)
 
     def encode_text(self, text): 
         x = self.token_embedding(text).type(self.dtype)  
@@ -399,7 +511,9 @@ def convert_weights(model: nn.Module):
     model.apply(_convert_weights_to_fp16)
 
 
-def build_model(state_dict: dict, h_resolution: int, w_resolution: int, vision_stride_size: int):
+def build_model(state_dict: dict, h_resolution: int, w_resolution: int, vision_stride_size: int,
+                num_keypoints: int = 30, use_kp_confidence: bool = False,
+                keypoints_normalized: bool = True, kp_hidden_dim: int = 128):
     vit = "visual.proj" in state_dict
 
     if vit:
@@ -428,7 +542,8 @@ def build_model(state_dict: dict, h_resolution: int, w_resolution: int, vision_s
         embed_dim,
         image_resolution, vision_layers, vision_width, vision_patch_size, vision_stride_size,
         context_length, vocab_size, transformer_width, transformer_heads, transformer_layers,
-        h_resolution, w_resolution
+        h_resolution, w_resolution, num_keypoints, use_kp_confidence,
+        keypoints_normalized, kp_hidden_dim
     )
     if vit:
         state_dict["visual.positional_embedding"] = resize_pos_embed(state_dict["visual.positional_embedding"], model.visual.positional_embedding, h_resolution, w_resolution)
@@ -442,7 +557,9 @@ def build_model(state_dict: dict, h_resolution: int, w_resolution: int, vision_s
             
     convert_weights(model)
 
-    model.load_state_dict(state_dict)
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    print("CLIP checkpoint missing_keys: {}".format(incompatible.missing_keys))
+    print("CLIP checkpoint unexpected_keys: {}".format(incompatible.unexpected_keys))
     return model.eval()
 
 import math
