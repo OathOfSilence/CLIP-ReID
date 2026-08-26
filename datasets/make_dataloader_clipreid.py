@@ -19,17 +19,25 @@ def train_collate_fn(batch):
     """
     # collate_fn这个函数的输入就是一个list，list的长度是一个batch size，list中的每个元素都是__getitem__得到的结果
     """
-    imgs, pids, camids, viewids , _ = zip(*batch)
+    imgs, pids, camids, viewids, _ = zip(*(sample[:5] for sample in batch))
     pids = torch.tensor(pids, dtype=torch.int64)
     viewids = torch.tensor(viewids, dtype=torch.int64)
     camids = torch.tensor(camids, dtype=torch.int64)
-    return torch.stack(imgs, dim=0), pids, camids, viewids,
+    result = (torch.stack(imgs, dim=0), pids, camids, viewids)
+    # A future dataset implementation may append [K, 3] keypoints after the
+    # existing image path without changing the legacy sample contract.
+    if len(batch[0]) > 5:
+        result += (torch.stack([sample[5] for sample in batch], dim=0),)
+    return result
 
 def val_collate_fn(batch):
-    imgs, pids, camids, viewids, img_paths = zip(*batch)
+    imgs, pids, camids, viewids, img_paths = zip(*(sample[:5] for sample in batch))
     viewids = torch.tensor(viewids, dtype=torch.int64)
     camids_batch = torch.tensor(camids, dtype=torch.int64)
-    return torch.stack(imgs, dim=0), pids, camids, camids_batch, viewids, img_paths
+    result = (torch.stack(imgs, dim=0), pids, camids, camids_batch, viewids, img_paths)
+    if len(batch[0]) > 5:
+        result += (torch.stack([sample[5] for sample in batch], dim=0),)
+    return result
 
 def make_dataloader(cfg):
     train_transforms = T.Compose([

@@ -79,11 +79,14 @@ def do_train_stage2(cfg,
         scheduler.step()
 
         model.train()
-        for n_iter, (img, vid, target_cam, target_view) in enumerate(train_loader_stage2):
+        for n_iter, batch_data in enumerate(train_loader_stage2):
+            img, vid, target_cam, target_view = batch_data[:4]
+            keypoints = batch_data[4] if len(batch_data) > 4 else None
             optimizer.zero_grad()
             optimizer_center.zero_grad()
             img = img.to(device)
             target = vid.to(device)
+            keypoints = keypoints.to(device) if keypoints is not None else None
             if cfg.MODEL.SIE_CAMERA:
                 target_cam = target_cam.to(device)
             else: 
@@ -93,7 +96,9 @@ def do_train_stage2(cfg,
             else: 
                 target_view = None
             with amp.autocast(enabled=True):
-                score, feat, image_features = model(x = img, label = target, cam_label=target_cam, view_label=target_view)
+                score, feat, image_features = model(
+                    x=img, label=target, cam_label=target_cam,
+                    view_label=target_view, keypoints=keypoints)
                 logits = image_features @ text_features.t()
                 loss = loss_fn(score, feat, target, target_cam, logits)
 
@@ -140,9 +145,12 @@ def do_train_stage2(cfg,
             if cfg.MODEL.DIST_TRAIN:
                 if dist.get_rank() == 0:
                     model.eval()
-                    for n_iter, (img, vid, camid, camids, target_view, _) in enumerate(val_loader):
+                    for n_iter, batch_data in enumerate(val_loader):
+                        img, vid, camid, camids, target_view, _ = batch_data[:6]
+                        keypoints = batch_data[6] if len(batch_data) > 6 else None
                         with torch.no_grad():
                             img = img.to(device)
+                            keypoints = keypoints.to(device) if keypoints is not None else None
                             if cfg.MODEL.SIE_CAMERA:
                                 camids = camids.to(device)
                             else: 
@@ -151,7 +159,8 @@ def do_train_stage2(cfg,
                                 target_view = target_view.to(device)
                             else: 
                                 target_view = None
-                            feat = model(img, cam_label=camids, view_label=target_view)
+                            feat = model(img, cam_label=camids, view_label=target_view,
+                                         keypoints=keypoints)
                             evaluator.update((feat, vid, camid))
                     cmc, mAP, _, _, _, _, _ = evaluator.compute()
                     logger.info("Validation Results - Epoch: {}".format(epoch))
@@ -161,9 +170,12 @@ def do_train_stage2(cfg,
                     torch.cuda.empty_cache()
             else:
                 model.eval()
-                for n_iter, (img, vid, camid, camids, target_view, _) in enumerate(val_loader):
+                for n_iter, batch_data in enumerate(val_loader):
+                    img, vid, camid, camids, target_view, _ = batch_data[:6]
+                    keypoints = batch_data[6] if len(batch_data) > 6 else None
                     with torch.no_grad():
                         img = img.to(device)
+                        keypoints = keypoints.to(device) if keypoints is not None else None
                         if cfg.MODEL.SIE_CAMERA:
                             camids = camids.to(device)
                         else: 
@@ -172,7 +184,8 @@ def do_train_stage2(cfg,
                             target_view = target_view.to(device)
                         else: 
                             target_view = None
-                        feat = model(img, cam_label=camids, view_label=target_view)
+                        feat = model(img, cam_label=camids, view_label=target_view,
+                                     keypoints=keypoints)
                         evaluator.update((feat, vid, camid))
                 cmc, mAP, _, _, _, _, _ = evaluator.compute()
                 logger.info("Validation Results - Epoch: {}".format(epoch))
@@ -207,9 +220,12 @@ def do_inference(cfg,
     model.eval()
     img_path_list = []
 
-    for n_iter, (img, pid, camid, camids, target_view, imgpath) in enumerate(val_loader):
+    for n_iter, batch_data in enumerate(val_loader):
+        img, pid, camid, camids, target_view, imgpath = batch_data[:6]
+        keypoints = batch_data[6] if len(batch_data) > 6 else None
         with torch.no_grad():
             img = img.to(device)
+            keypoints = keypoints.to(device) if keypoints is not None else None
             if cfg.MODEL.SIE_CAMERA:
                 camids = camids.to(device)
             else: 
@@ -218,7 +234,8 @@ def do_inference(cfg,
                 target_view = target_view.to(device)
             else: 
                 target_view = None
-            feat = model(img, cam_label=camids, view_label=target_view)
+            feat = model(img, cam_label=camids, view_label=target_view,
+                         keypoints=keypoints)
             evaluator.update((feat, pid, camid))
             img_path_list.extend(imgpath)
 

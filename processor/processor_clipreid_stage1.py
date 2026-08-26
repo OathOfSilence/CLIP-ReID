@@ -41,11 +41,14 @@ def do_train_stage1(cfg,
     image_features = []
     labels = []
     with torch.no_grad():
-        for n_iter, (img, vid, target_cam, target_view) in enumerate(train_loader_stage1):
+        for n_iter, batch_data in enumerate(train_loader_stage1):
+            img, vid, target_cam, target_view = batch_data[:4]
+            keypoints = batch_data[4] if len(batch_data) > 4 else None
             img = img.to(device)
             target = vid.to(device)
+            keypoints = keypoints.to(device) if keypoints is not None else None
             with amp.autocast(enabled=True):
-                image_feature = model(img, target, get_image = True)
+                image_feature = model(img, target, get_image=True, keypoints=keypoints)
                 for i, img_feat in zip(target, image_feature):
                     labels.append(i)
                     image_features.append(img_feat.cpu())

@@ -57,6 +57,14 @@ _C.MODEL.ATT_DROP_RATE = 0.0
 _C.MODEL.TRANSFORMER_TYPE = 'None'
 _C.MODEL.STRIDE_SIZE = [16, 16]
 
+# Multi-head keypoint relative position encoding (visual ViT only).
+_C.MODEL.KP_RPE = True
+_C.MODEL.NUM_KEYPOINTS = 30
+_C.MODEL.USE_KP_CONFIDENCE = False
+# True when dataset coordinates already contain x/width and y/height.
+_C.MODEL.KEYPOINTS_NORMALIZED = True
+_C.MODEL.KP_RPE_HIDDEN_DIM = 128
+
 # SIE Parameter
 _C.MODEL.SIE_COE = 3.0
 _C.MODEL.SIE_CAMERA = False
